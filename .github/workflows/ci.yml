@@ -33,7 +33,7 @@ jobs:
         id: lint
         continue-on-error: true
         with:
-          version: latest
+          version: v2.15.0
           args: --fix
 
       - name: Save lint fixes
@@ -60,7 +60,13 @@ jobs:
           echo "::error::Lint failed or requires fixes. Download the lint-fixes artifact if available."
           exit 1
 
+      - run: make vet
+
       - run: make test
+
+      - run: make build
+
+      - run: make check-deps
 
       - uses: golang/govulncheck-action@v1
         with:
@@ -68,8 +74,48 @@ jobs:
           cache: false
           repo-checkout: false
 
+  modules:
+    name: Module (${{ matrix.module }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [format/ini, format/toml, format/yaml]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: ${{ matrix.module }}/go.mod
+
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15.0
+          working-directory: ${{ matrix.module }}
+          args: --config ${{ github.workspace }}/.golangci.yml
+
+      - name: Vet
+        working-directory: ${{ matrix.module }}
+        run: go vet ./...
+
+      - name: Test
+        working-directory: ${{ matrix.module }}
+        run: go test -race ./...
+
+      - name: Build
+        working-directory: ${{ matrix.module }}
+        run: go build -mod=readonly ./...
+
+      - name: Vulnerability check
+        working-directory: ${{ matrix.module }}
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
   autofix:
-    needs: check
+    needs: [check, modules]
     if: >-
       !cancelled() && needs.check.outputs.autofix == 'true' &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)

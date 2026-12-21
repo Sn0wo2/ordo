@@ -42,7 +42,7 @@ jobs:
         uses: lewagon/wait-on-check-action@v1.9.1
         with:
           ref: ${{ github.sha }}
-          check-name: Checks
+          check-regexp: '^(Checks|Module .*)$'
           repo-token: ${{ secrets.GITHUB_TOKEN }}
           allowed-conclusions: success
 
@@ -79,14 +79,33 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          persist-credentials: false
+          persist-credentials: true
 
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+
+      - name: Check nested module versions
+        run: node scripts/check-modules.js
 
       - uses: goreleaser/goreleaser-action@v7
         with:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag nested modules
+        run: |
+          set -euo pipefail
+          for module in format/ini format/toml format/yaml; do
+            tag="$module/$GITHUB_REF_NAME"
+            if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+              test "$(git rev-list -n 1 "$tag")" = "$GITHUB_SHA" || {
+                echo "::error::$tag points to a different commit"
+                exit 1
+              }
+              continue
+            fi
+            git tag "$tag" "$GITHUB_SHA"
+            git push origin "$tag"
+          done
