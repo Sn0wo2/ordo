@@ -2,51 +2,70 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*.*"]
   workflow_dispatch:
     inputs:
+      version:
+        description: Version to release (e.g. 0.1.1)
+        required: true
+        type: string
       snapshot:
-        description: Build a snapshot without publishing
+        description: Build a snapshot without tagging or publishing
         type: boolean
-        default: true
 
 permissions: {}
 
 concurrency:
-  group: release-${{ inputs.snapshot && 'snapshot' || 'publish' }}-${{ github.ref }}
+  group: release-${{ inputs.snapshot && format('snapshot-{0}', github.ref) || 'publish' }}
   cancel-in-progress: ${{ inputs.snapshot == true }}
 
 jobs:
-  check-release:
-    if: github.ref_type == 'tag' && !inputs.snapshot
+  prepare:
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       checks: read
     outputs:
       skip: ${{ steps.release.outputs.skip }}
+      version: ${{ steps.release.outputs.version }}
+      sha: ${{ steps.tag.outputs.sha || steps.release.outputs.sha }}
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Check for an already published release
+      - uses: Sn0wo2/actions/release-prepare@v1
         id: release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node scripts/check-release.js
-
-      - name: Reuse CI checks for this commit
-        if: steps.release.outputs.skip != 'true'
-        timeout-minutes: 15
-        uses: lewagon/wait-on-check-action@v1.9.1
         with:
-          ref: ${{ github.sha }}
-          check-regexp: '^(Checks|Module .*)$'
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-          allowed-conclusions: success
+          version: ${{ inputs.version || github.ref_name }}
+          snapshot: ${{ inputs.snapshot }}
+
+      - uses: Sn0wo2/actions/reuse-ci@v1
+        id: ci
+        if: github.event_name == 'push' && steps.release.outputs.skip != 'true'
+        timeout-minutes: 15
+
+      - uses: actions/setup-go@v7
+        if: &check steps.release.outputs.skip != 'true' && steps.ci.outputs.reused != 'true'
+        with:
+          go-version-file: go.mod
+
+      - uses: golangci/golangci-lint-action@v10.0.0
+        if: *check
+        with:
+          version: latest
+
+      - uses: extractions/setup-just@v4
+        if: *check
+
+      - name: Check the release candidate
+        if: *check
+        run: just test security
+
+      - uses: Sn0wo2/actions/release-tag@v1
+        id: tag
+        if: ${{ !inputs.snapshot && steps.release.outputs.skip != 'true' }}
+        with:
+          version: ${{ steps.release.outputs.version }}
 
   snapshot:
+    needs: prepare
     if: inputs.snapshot
     runs-on: ubuntu-latest
     permissions:
@@ -54,6 +73,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ needs.prepare.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -61,44 +81,64 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - uses: Sn0wo2/actions/goreleaser-setup@v1
+
       - uses: goreleaser/goreleaser-action@v7
         with:
           args: release --clean --snapshot
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GORELEASER_CURRENT_TAG: v${{ needs.prepare.outputs.version }}
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: release-snapshot
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/artifacts.json
+            dist/metadata.json
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: warn
 
   release:
-    needs: check-release
-    if: >-
-      github.ref_type == 'tag' && !inputs.snapshot &&
-      needs.check-release.outputs.skip != 'true'
+    needs: prepare
+    if: ${{ !inputs.snapshot && needs.prepare.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      packages: write
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ needs.prepare.outputs.sha }}
           fetch-depth: 0
-          persist-credentials: true
 
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
 
+      - uses: Sn0wo2/actions/goreleaser-setup@v1
+        with:
+          login: true
+
       - name: Check nested module versions
-        run: node scripts/check-modules.js
+        run: node scripts/check-modules.js "v${{ needs.prepare.outputs.version }}"
 
       - uses: goreleaser/goreleaser-action@v7
         with:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GORELEASER_CURRENT_TAG: v${{ needs.prepare.outputs.version }}
 
       - name: Tag nested modules
         run: |
           set -euo pipefail
           for module in format/ini format/toml format/yaml; do
-            tag="$module/$GITHUB_REF_NAME"
+            tag="$module/v${{ needs.prepare.outputs.version }}"
             if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
               test "$(git rev-list -n 1 "$tag")" = "$GITHUB_SHA" || {
                 echo "::error::$tag points to a different commit"
